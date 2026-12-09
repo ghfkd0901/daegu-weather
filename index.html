@@ -39,6 +39,10 @@
 <p><button id="copyGas">표 복사</button></p>
 <p class="muted" id="gasNote"></p>
 
+<h4>일별 기온 <select id="dailyWhich"><option value="cur">기준월</option><option value="prev">전월</option></select></h4>
+<table id="dailyTbl"></table>
+<p><button id="copyDaily">표 복사</button></p>
+
 <h3>월별 일평균기온 비교</h3>
 <p>
   월 <select id="month"></select>
@@ -75,14 +79,14 @@ async function main() {
   const lines = csvText.replace(/^﻿/, "").trim().split(/\r?\n/);
   const head = lines[0].split(",");
   const ix = k => head.findIndex(h => h.startsWith(k));
-  const iD = ix("일시"), iA = ix("평균기온"), iN = ix("최저기온"), iX = ix("최고기온");
+  const iD = ix("일시"), iA = ix("평균기온"), iN = ix("최저기온"), iX = ix("최고기온"), iR = ix("일강수량");
   if (iD < 0 || iA < 0) throw new Error("CSV 형식이 예상과 다릅니다: " + lines[0].slice(0, 80));
   const num = s => s === "" || s == null ? null : +s;
   const rows = lines.slice(1).map(l => {
     const c = l.split(",");
     const avg = num(c[iA]);
     return { date: c[iD], y: +c[iD].slice(0, 4), m: +c[iD].slice(5, 7), d: +c[iD].slice(8, 10),
-             avg, min: num(c[iN]), max: num(c[iX]), hdd: avg == null ? null : Math.max(0, 18 - avg) };
+             avg, min: num(c[iN]), max: num(c[iX]), rain: iR < 0 ? null : num(c[iR]), hdd: avg == null ? null : Math.max(0, 18 - avg) };
   });
   const byDate = Object.fromEntries(rows.map(r => [r.date, r]));
   const last = rows[rows.length - 1];
@@ -137,7 +141,31 @@ async function main() {
     catch { msgEl.textContent = "복사 실패: 표를 드래그해서 복사하세요"; }
     setTimeout(() => msgEl.textContent = "", 3000);
   };
-  let salesTSV = "", gasTSV = "";
+  let salesTSV = "", gasTSV = "", dailyTSV = "";
+  const WD = ["일", "월", "화", "수", "목", "금", "토"];
+  const pad = n => String(n).padStart(2, "0");
+  const f1 = v => v == null || isNaN(v) ? "-" : v.toFixed(1);
+  const renderDaily = () => {
+    const y0 = +$("ty").value, m0 = +$("tm").value;
+    const [y, m] = $("dailyWhich").value === "prev" ? prevYM(y0, m0) : [y0, m0];
+    const head = ["일자", "요일", "평균기온", "최저기온", "최고기온", "전년 같은 날", "전년대비", "HDD(18)", "강수량(mm)"];
+    const body = [];
+    const n = new Date(y, m, 0).getDate();
+    for (let d = 1; d <= n; d++) {
+      const r = byDate[`${y}-${pad(m)}-${pad(d)}`];
+      if (!r) continue;
+      const ly = byDate[`${y - 1}-${pad(m)}-${pad(d)}`];
+      body.push([`${y}-${pad(m)}-${pad(d)}`, WD[new Date(y, m - 1, d).getDay()], f1(r.avg), f1(r.min), f1(r.max),
+        f1(ly?.avg), f1(ly?.avg == null || r.avg == null ? null : r.avg - ly.avg), f1(r.hdd), r.rain == null ? "" : f1(r.rain)]);
+    }
+    const days = body.map(b => byDate[b[0]]);
+    const avgOf = k => mean(days.map(x => x[k]));
+    if (body.length) body.push(["평균/합계", "", f1(avgOf("avg")), f1(avgOf("min")), f1(avgOf("max")),
+      f1(mean(body.map(b => b[5] === "-" ? null : +b[5]))), "", f1(days.reduce((s, x) => s + (x.hdd ?? 0), 0)),
+      f1(days.reduce((s, x) => s + (x.rain ?? 0), 0))]);
+    $("dailyTbl").innerHTML = body.length ? tableHTML(head, body) : "<tr><td>해당 월 데이터가 없습니다.</td></tr>";
+    dailyTSV = toTSV(head, body);
+  };
 
   const renderTools = () => {
     const y = +$("ty").value, m = +$("tm").value;
@@ -161,7 +189,7 @@ async function main() {
     const gp = gasStats(py1, pm1), gc = gasStats(y, m);
     if (vp == null || vc == null || !gp || !gc) {
       $("verdict").innerHTML = "판정을 위한 과거 데이터 또는 당해 데이터가 충분하지 않습니다.";
-      $("gasTbl").innerHTML = ""; $("gasNote").textContent = ""; gasTSV = ""; return;
+      $("gasTbl").innerHTML = ""; $("gasNote").textContent = ""; gasTSV = ""; renderDaily(); return;
     }
     const qCur = r2((vc + vp) / 2), q5 = r2((gc.avg + gp.avg) / 2), qStd = r2((gc.std + gp.std) / 2);
     const dAbs = r2(Math.abs(qCur - q5)), bad = dAbs > qStd;
@@ -177,6 +205,7 @@ async function main() {
       ["분기(2개월) 평균", f2(qCur), f2(lq), f2(q5), f2(qStd), f2(dAbs)],
     ];
     $("gasTbl").innerHTML = tableHTML(gHead, gBody);
+    renderDaily();
     gasTSV = toTSV(gHead, gBody);
     $("gasNote").textContent = `판정 원리: |${f2(qCur)}(당해) - ${f2(q5)}(기준)| = ${f2(dAbs)} 이(가) 표준편차 ${f2(qStd)}보다 ` +
       `${bad ? "크므로 이상기온" : "작거나 같으므로 정상"}입니다. 기준값은 당해 제외 직전 7개년 같은 달에서 최고·최저를 뺀 5개년 평균·표준편차예요.`;
@@ -184,6 +213,8 @@ async function main() {
   $("ty").oninput = renderTools; $("tm").onchange = renderTools;
   $("copySales").onclick = () => copy(salesTSV, $("copyMsg"));
   $("copyGas").onclick = () => copy(gasTSV, $("copyMsg"));
+  $("copyDaily").onclick = () => copy(dailyTSV, $("copyMsg"));
+  $("dailyWhich").onchange = renderDaily;
   renderTools();
 
   // 월별 비교 차트
