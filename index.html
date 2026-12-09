@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>대구 일별기온</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<style>
+  body { font-family: system-ui, "Malgun Gothic", sans-serif; max-width: 1000px; margin: 0 auto; padding: 16px; }
+  .cards { display: flex; gap: 12px; flex-wrap: wrap; }
+  .card { border: 1px solid #ddd; border-radius: 6px; padding: 10px 14px; min-width: 150px; }
+  .card b { font-size: 1.5em; display: block; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { border-bottom: 1px solid #eee; padding: 4px 8px; text-align: right; }
+  th:first-child, td:first-child { text-align: left; }
+  .up { color: #c62828; } .down { color: #1565c0; }
+  .muted { color: #777; font-size: .9em; }
+</style>
+</head>
+<body>
+<h2>대구(143) 일별기온</h2>
+<p class="muted" id="meta">불러오는 중…</p>
+
+<h3>최신일</h3>
+<div class="cards" id="cards"></div>
+
+<h3>월별 일평균기온 비교</h3>
+<p>
+  월 <select id="month"></select>
+  값 <select id="metric">
+    <option value="avg">평균기온</option><option value="min">최저기온</option>
+    <option value="max">최고기온</option><option value="hdd">HDD(18℃)</option>
+  </select>
+  <span id="years"></span>
+</p>
+<canvas id="chart" height="110"></canvas>
+
+<h3>최근 13개월 월평균</h3>
+<table id="monthly"><thead><tr>
+  <th>월</th><th>평균기온</th><th>전년 동월</th><th>전년비</th><th>평년(직전10년)</th><th>평년비</th><th>HDD 합계</th>
+</tr></thead><tbody></tbody></table>
+
+<p class="muted"><a href="data/daegu_daily.csv" download>전체 CSV 내려받기</a> · 출처: 기상청 ASOS 일자료(공공데이터포털)</p>
+
+<script>
+const $ = id => document.getElementById(id);
+const fmt = (v, d = 1) => v == null || isNaN(v) ? "-" : v.toFixed(d);
+const diff = v => v == null || isNaN(v) ? "-" :
+  `<span class="${v > 0 ? "up" : v < 0 ? "down" : ""}">${v > 0 ? "+" : ""}${v.toFixed(1)}</span>`;
+const mean = a => { a = a.filter(x => x != null && !isNaN(x)); return a.length ? a.reduce((s, x) => s + x, 0) / a.length : null; };
+
+async function main() {
+  const [csvText, meta] = await Promise.all([
+    fetch("data/daegu_daily.csv", { cache: "no-store" }).then(r => r.text()),
+    fetch("data/meta.json", { cache: "no-store" }).then(r => r.json()).catch(() => ({})),
+  ]);
+  const lines = csvText.replace(/^﻿/, "").trim().split(/\r?\n/);
+  const head = lines[0].split(",");
+  const ix = k => head.findIndex(h => h.startsWith(k));
+  const iD = ix("일시"), iA = ix("평균기온"), iN = ix("최저기온"), iX = ix("최고기온");
+  const num = s => s === "" || s == null ? null : +s;
+  const rows = lines.slice(1).map(l => {
+    const c = l.split(",");
+    const avg = num(c[iA]);
+    return { date: c[iD], y: +c[iD].slice(0, 4), m: +c[iD].slice(5, 7), d: +c[iD].slice(8, 10),
+             avg, min: num(c[iN]), max: num(c[iX]), hdd: avg == null ? null : Math.max(0, 18 - avg) };
+  });
+  const byDate = Object.fromEntries(rows.map(r => [r.date, r]));
+  const last = rows[rows.length - 1];
+  $("meta").textContent = `마지막 관측일 ${last.date} · 총 ${rows.length.toLocaleString()}일 · 갱신 ${meta.updated_at ?? "-"}`;
+
+  // 최신일 카드
+  const lastYear = byDate[`${last.y - 1}${last.date.slice(4)}`];
+  const normal = mean(rows.filter(r => r.m === last.m && r.d === last.d && r.y >= last.y - 10 && r.y < last.y).map(r => r.avg));
+  $("cards").innerHTML = `
+    <div class="card">평균기온<b>${fmt(last.avg)}℃</b>${last.date}</div>
+    <div class="card">최저 / 최고<b>${fmt(last.min)} / ${fmt(last.max)}</b>℃</div>
+    <div class="card">전년 같은 날<b>${fmt(lastYear?.avg)}℃</b>차이 ${diff(last.avg - lastYear?.avg)}</div>
+    <div class="card">평년(직전 10년 같은 날)<b>${fmt(normal)}℃</b>차이 ${diff(last.avg - normal)}</div>`;
+
+  // 월별 비교 차트
+  for (let m = 1; m <= 12; m++) $("month").add(new Option(`${m}월`, m, false, m === last.m));
+  const allYears = [...new Set(rows.map(r => r.y))].sort((a, b) => b - a);
+  $("years").innerHTML = allYears.slice(0, 8).map((y, i) =>
+    `<label><input type="checkbox" value="${y}" ${i < 2 ? "checked" : ""}> ${y}</label>`).join(" ");
+  let chart;
+  const draw = () => {
+    const m = +$("month").value, key = $("metric").value;
+    const years = [...$("years").querySelectorAll("input:checked")].map(x => +x.value);
+    const days = Array.from({ length: 31 }, (_, i) => i + 1);
+    const palette = ["#d32f2f", "#1976d2", "#388e3c", "#f57c00", "#7b1fa2", "#00838f", "#5d4037", "#c2185b"];
+    const series = years.map(y => ({
+      label: `${y}`, tension: .2, pointRadius: 2,
+      borderColor: palette[allYears.indexOf(y) % palette.length], backgroundColor: palette[allYears.indexOf(y) % palette.length],
+      data: days.map(d => byDate[`${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`]?.[key] ?? null),
+    }));
+    const base = last.y;
+    series.push({ label: "평년(직전10년)", borderDash: [6, 4], pointRadius: 0, borderColor: "#999",
+      data: days.map(d => mean(rows.filter(r => r.m === m && r.d === d && r.y >= base - 10 && r.y < base).map(r => r[key]))) });
+    chart?.destroy();
+    chart = new Chart($("chart"), { type: "line", data: { labels: days.map(d => `${d}일`), datasets: series },
+      options: { spanGaps: false, interaction: { mode: "index", intersect: false } } });
+  };
+  ["month", "metric"].forEach(id => $(id).onchange = draw);
+  $("years").onchange = draw;
+  draw();
+
+  // 최근 13개월 표
+  const monthAgg = (y, m) => {
+    const r = rows.filter(x => x.y === y && x.m === m);
+    return r.length ? { avg: mean(r.map(x => x.avg)), hdd: r.reduce((s, x) => s + (x.hdd ?? 0), 0), n: r.length } : null;
+  };
+  const trs = [];
+  for (let k = 0; k < 13; k++) {
+    const t = new Date(last.y, last.m - 1 - k, 1), y = t.getFullYear(), m = t.getMonth() + 1;
+    const cur = monthAgg(y, m), prev = monthAgg(y - 1, m);
+    const nrm = mean(Array.from({ length: 10 }, (_, i) => monthAgg(y - 1 - i, m)?.avg));
+    if (!cur) continue;
+    trs.push(`<tr><td>${y}-${String(m).padStart(2, "0")}${cur.n < 28 ? ` <span class="muted">(${cur.n}일)</span>` : ""}</td>
+      <td>${fmt(cur.avg)}</td><td>${fmt(prev?.avg)}</td><td>${diff(cur.avg - prev?.avg)}</td>
+      <td>${fmt(nrm)}</td><td>${diff(cur.avg - nrm)}</td><td>${fmt(cur.hdd, 0)}</td></tr>`);
+  }
+  document.querySelector("#monthly tbody").innerHTML = trs.join("");
+}
+main().catch(e => { $("meta").textContent = "데이터를 불러오지 못했습니다: " + e; });
+</script>
+</body>
+</html>
