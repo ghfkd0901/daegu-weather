@@ -24,6 +24,21 @@
 <h3>최신일</h3>
 <div class="cards" id="cards"></div>
 
+<h3>판매량분석서 기온표 · 이상기온 판정</h3>
+<p>기준 연월 <input type="number" id="ty" style="width:5em"> 년 <select id="tm"></select> 월
+  <span class="muted">(기준월과 그 전월 2개월)</span></p>
+
+<h4>월 기온 비교표 (판매량분석서용)</h4>
+<table id="salesTbl"></table>
+<p><button id="copySales">표 복사 (엑셀 붙여넣기)</button> <span id="copyMsg" class="muted"></span></p>
+<p class="muted" id="salesNote"></p>
+
+<h4>이상기온 판정 (KOGAS 수급계약 기준)</h4>
+<p id="verdict"></p>
+<table id="gasTbl"></table>
+<p><button id="copyGas">표 복사</button></p>
+<p class="muted" id="gasNote"></p>
+
 <h3>월별 일평균기온 비교</h3>
 <p>
   월 <select id="month"></select>
@@ -51,13 +66,17 @@ const mean = a => { a = a.filter(x => x != null && !isNaN(x)); return a.length ?
 
 async function main() {
   const [csvText, meta] = await Promise.all([
-    fetch("data/daegu_daily.csv", { cache: "no-store" }).then(r => r.text()),
+    fetch("data/daegu_daily.csv", { cache: "no-store" }).then(r => {
+      if (!r.ok) throw new Error("아직 수집된 데이터가 없습니다 (data/daegu_daily.csv 없음). Actions에서 수집을 먼저 실행하세요.");
+      return r.text();
+    }),
     fetch("data/meta.json", { cache: "no-store" }).then(r => r.json()).catch(() => ({})),
   ]);
   const lines = csvText.replace(/^﻿/, "").trim().split(/\r?\n/);
   const head = lines[0].split(",");
   const ix = k => head.findIndex(h => h.startsWith(k));
   const iD = ix("일시"), iA = ix("평균기온"), iN = ix("최저기온"), iX = ix("최고기온");
+  if (iD < 0 || iA < 0) throw new Error("CSV 형식이 예상과 다릅니다: " + lines[0].slice(0, 80));
   const num = s => s === "" || s == null ? null : +s;
   const rows = lines.slice(1).map(l => {
     const c = l.split(",");
@@ -77,6 +96,95 @@ async function main() {
     <div class="card">최저 / 최고<b>${fmt(last.min)} / ${fmt(last.max)}</b>℃</div>
     <div class="card">전년 같은 날<b>${fmt(lastYear?.avg)}℃</b>차이 ${diff(last.avg - lastYear?.avg)}</div>
     <div class="card">평년(직전 10년 같은 날)<b>${fmt(normal)}℃</b>차이 ${diff(last.avg - normal)}</div>`;
+
+  // ===== 월평균 집계 (스트림릿과 같이 월평균을 소수 둘째자리로 반올림해서 사용) =====
+  const r2 = v => v == null || isNaN(v) ? null : Math.round(v * 100 + Number.EPSILON * 100) / 100;
+  const mAgg = {};
+  rows.forEach(r => { if (r.avg == null) return; const k = r.date.slice(0, 7); (mAgg[k] ??= { s: 0, n: 0 }); mAgg[k].s += r.avg; mAgg[k].n++; });
+  const ymKey = (y, m) => { const d = new Date(y, m - 1, 1); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`; };
+  const mval = (y, m) => { const a = mAgg[ymKey(y, m)]; return a ? r2(a.s / a.n) : null; };
+  const mcnt = (y, m) => mAgg[ymKey(y, m)]?.n ?? 0;
+  const prevYM = (y, m) => m === 1 ? [y - 1, 12] : [y, m - 1];
+  const sd = a => { const mu = a.reduce((s, x) => s + x, 0) / a.length; return Math.sqrt(a.reduce((s, x) => s + (x - mu) ** 2, 0) / a.length); };
+  const sub = (a, b) => a == null || b == null ? null : r2(a - b);
+
+  // 판매량분석서용 5년 평균: 당년 포함 최근 7개년에서 최고·최저 제외 (월기온분석표_판매량분석용.py와 동일)
+  const avg5Sales = (y, m) => {
+    let v = []; for (let yy = y - 6; yy <= y; yy++) { const x = mval(yy, m); if (x != null) v.push(x); }
+    if (v.length >= 7) { v.sort((a, b) => a - b); v = v.slice(1, -1); }
+    return v.length ? r2(mean(v)) : null;
+  };
+  // 이상기온 판정용: 당해 제외 직전 7개년, 최고·최저 제외 5개년 평균·표준편차 (70_이상기온판정식.py와 동일)
+  const gasStats = (y, m) => {
+    const v = []; for (let i = 1; i <= 7; i++) { const x = mval(y - i, m); if (x != null) v.push(x); }
+    if (v.length < 7) return null;
+    v.sort((a, b) => a - b); const t = v.slice(1, -1);
+    return { avg: r2(mean(t)), std: r2(sd(t)) };
+  };
+
+  // 기본 기준월: 마지막 관측일이 월말이면 그 달, 아니면 전월(다 찬 달)
+  const lastDay = new Date(last.y, last.m, 0).getDate();
+  const [dy, dm] = last.d === lastDay ? [last.y, last.m] : prevYM(last.y, last.m);
+  for (let m = 1; m <= 12; m++) $("tm").add(new Option(m, m, false, m === dm));
+  $("ty").value = dy;
+
+  const f2 = v => v == null ? "-" : v.toFixed(2);
+  const tableHTML = (head, body) => `<thead><tr>${head.map(h => `<th>${h}</th>`).join("")}</tr></thead><tbody>` +
+    body.map(r => `<tr>${r.map(c => `<td>${c}</td>`).join("")}</tr>`).join("") + "</tbody>";
+  const toTSV = (head, body) => [head, ...body].map(r => r.map(c => String(c).replace(/<[^>]+>/g, "")).join("\t")).join("\n");
+  const copy = async (text, msgEl) => {
+    try { await navigator.clipboard.writeText(text); msgEl.textContent = "복사됨 — 엑셀에서 붙여넣기(Ctrl+V) 하세요"; }
+    catch { msgEl.textContent = "복사 실패: 표를 드래그해서 복사하세요"; }
+    setTimeout(() => msgEl.textContent = "", 3000);
+  };
+  let salesTSV = "", gasTSV = "";
+
+  const renderTools = () => {
+    const y = +$("ty").value, m = +$("tm").value;
+    const months = [prevYM(y, m), [y, m]];
+
+    // --- 판매량분석서 표 ---
+    const sHead = ["구 분", "집계일수", "당 년", "전 년", "전년대비 증 감", "5년 평균", "5년 평균 대비"];
+    let warn = false;
+    const sBody = months.map(([yy, mm]) => {
+      const cur = mval(yy, mm), py = mval(yy - 1, mm), a5 = avg5Sales(yy, mm), n = mcnt(yy, mm);
+      if (cur != null && n < 28) warn = true;
+      return [`${mm}월`, `${n}일`, f2(cur), f2(py), f2(sub(cur, py)), f2(a5), f2(sub(cur, a5))];
+    });
+    $("salesTbl").innerHTML = tableHTML(sHead, sBody);
+    salesTSV = toTSV(sHead, sBody);
+    $("salesNote").textContent = warn ? "⚠️ 집계일수가 28일 미만인 달이 있어 평균이 왜곡될 수 있어요." : "";
+
+    // --- 이상기온 판정 ---
+    const [py1, pm1] = months[0];
+    const vp = mval(py1, pm1), vc = mval(y, m);
+    const gp = gasStats(py1, pm1), gc = gasStats(y, m);
+    if (vp == null || vc == null || !gp || !gc) {
+      $("verdict").innerHTML = "판정을 위한 과거 데이터 또는 당해 데이터가 충분하지 않습니다.";
+      $("gasTbl").innerHTML = ""; $("gasNote").textContent = ""; gasTSV = ""; return;
+    }
+    const qCur = r2((vc + vp) / 2), q5 = r2((gc.avg + gp.avg) / 2), qStd = r2((gc.std + gp.std) / 2);
+    const dAbs = r2(Math.abs(qCur - q5)), bad = dAbs > qStd;
+    const [lp1, lm1] = prevYM(y - 1, m);
+    const lpv = mval(lp1, lm1), lcv = mval(y - 1, m);
+    const lq = lpv == null || lcv == null ? null : r2((lpv + lcv) / 2);
+    $("verdict").innerHTML = `최종 판정: <b class="${bad ? "up" : ""}">${bad ? "이상기온 (조정금 면제 대상)" : "정상기온"}</b>
+      · 당해 2개월 평균 <b>${f2(qCur)}℃</b> · 5개년 기준 평균 <b>${f2(q5)}℃</b> · 판정 기준값(표준편차) <b>${f2(qStd)}℃</b>`;
+    const gHead = ["구분", "당해 기온(A)", "전년 기온", "5개년 평균(B)", "표준편차", "차이(|A-B|)"];
+    const gBody = [
+      [`${pm1}월`, f2(vp), f2(lpv), f2(gp.avg), f2(gp.std), f2(r2(Math.abs(vp - gp.avg)))],
+      [`${m}월`, f2(vc), f2(lcv), f2(gc.avg), f2(gc.std), f2(r2(Math.abs(vc - gc.avg)))],
+      ["분기(2개월) 평균", f2(qCur), f2(lq), f2(q5), f2(qStd), f2(dAbs)],
+    ];
+    $("gasTbl").innerHTML = tableHTML(gHead, gBody);
+    gasTSV = toTSV(gHead, gBody);
+    $("gasNote").textContent = `판정 원리: |${f2(qCur)}(당해) - ${f2(q5)}(기준)| = ${f2(dAbs)} 이(가) 표준편차 ${f2(qStd)}보다 ` +
+      `${bad ? "크므로 이상기온" : "작거나 같으므로 정상"}입니다. 기준값은 당해 제외 직전 7개년 같은 달에서 최고·최저를 뺀 5개년 평균·표준편차예요.`;
+  };
+  $("ty").oninput = renderTools; $("tm").onchange = renderTools;
+  $("copySales").onclick = () => copy(salesTSV, $("copyMsg"));
+  $("copyGas").onclick = () => copy(gasTSV, $("copyMsg"));
+  renderTools();
 
   // 월별 비교 차트
   for (let m = 1; m <= 12; m++) $("month").add(new Option(`${m}월`, m, false, m === last.m));
