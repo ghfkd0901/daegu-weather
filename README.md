@@ -31,7 +31,9 @@ daegu_weather\
 ## 선택: BigQuery에도 쌓기
 
 - 시크릿 `GCP_SA_KEY`: 서비스계정 키 JSON 전체
-- 변수(Variables) `BQ_TABLE`: 예) `dse-marketing.weather.daegu_daily`
+- 변수(Variables) `BQ_TABLE`: `dse-marketing.sales.pbi_ref_weather_daily`
+  (Power BI 마트·판매량 분석이 쓰는 테이블. 2020-01-01 이후를 date·avg_temp·max_temp·min_temp 로 매일 덮어씀.
+   data_uploader 의 월간 업로드는 더 이상 기온을 올리지 않음)
 
 둘 다 있으면 매 실행 때 CSV 전체로 테이블을 덮어씁니다(약 1.1만 행이라 비용 거의 없음).
 
